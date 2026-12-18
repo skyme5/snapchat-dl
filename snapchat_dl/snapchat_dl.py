@@ -43,12 +43,74 @@ class SnapchatDL:
 
     def _api_response(self, username):
         web_url = self.endpoint_web.format(username)
-        return requests.get(
+        response = requests.get(
             web_url,
             headers={
-                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                # Snapchat's edge returns 403 Forbidden unless Brotli is advertised.
+                "Accept-Encoding": "gzip, deflate, br",
             },
-        ).text
+            timeout=30,
+        )
+        if response.status_code == requests.codes.not_found:
+            raise UserNotFoundError
+        if response.status_code != requests.codes.ok:
+            raise APIResponseError(
+                "HTTP {} for {}".format(response.status_code, web_url)
+            )
+        return response.text
+
+    @staticmethod
+    def _rsc_entries(flight_data):
+        """Yield entry objects from decoded RSC flight data."""
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r'"entry":\{', flight_data):
+            try:
+                entry, _ = decoder.raw_decode(flight_data, match.end() - 1)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                yield entry
+
+    def _web_fetch_story_from_rsc(self, chunks, username):
+        """Extract active story from Next.js App Router RSC flight chunks."""
+        try:
+            flight_data = json.loads('"' + "".join(chunks) + '"')
+        except ValueError:
+            raise APIResponseError
+
+        active_story = None
+        story_href = re.compile(
+            r"^/@{}/[^/]+$".format(re.escape(username)), re.IGNORECASE
+        )
+        for entry in self._rsc_entries(flight_data):
+            href = entry.get("href", "")
+            playback = entry.get("playback") or {}
+
+            if playback.get("kind") != "story":
+                continue
+            if story_href.match(href):
+                active_story = playback
+                break
+
+        if active_story is None:
+            return [], {"username": username}, [], []
+
+        timestamp = int((active_story.get("dateMs") or 0) / 1000)
+        items = (active_story.get("sequence") or {}).get("items") or []
+        stories = [
+            {
+                "snapId": {"value": item["id"]},
+                "snapUrls": {"mediaUrl": item["src"]},
+                "snapMediaType": 1 if item.get("kind") == "video" else 0,
+                "timestampInSec": {"value": timestamp},
+            }
+            for item in items
+        ]
+
+        return stories, {"username": username}, [], []
 
     def _web_fetch_story(self, username):
         """Download user stories from Web.
@@ -63,6 +125,16 @@ class SnapchatDL:
             (dict, dict): user_info, stories
         """
         response = self._api_response(username)
+
+        # Current profile pages use the Next.js App Router and stream their
+        # data as React Server Component rows via self.__next_f.push().
+        chunks = re.findall(
+            r'self\.__next_f\.push\(\[1,\s*"((?:[^"\\]|\\.)*)"\]\)', response
+        )
+        if chunks:
+            return self._web_fetch_story_from_rsc(chunks, username)
+
+        # Fallback for the legacy __NEXT_DATA__ page format.
         response_json_raw = re.findall(self.regexp_web_json, response)
 
         try:

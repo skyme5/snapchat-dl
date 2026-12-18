@@ -41,6 +41,12 @@ class TestSnapchat_dl(unittest.TestCase):
         self.html_nostories = open(
             "tests/mock_data/invalidusername-nostories.html", "r", encoding="utf8"
         ).read()
+        self.html_rsc = open(
+            "tests/mock_data/rsc-story.html", "r", encoding="utf8"
+        ).read()
+        self.html_rsc_nostories = open(
+            "tests/mock_data/rsc-no-stories.html", "r", encoding="utf8"
+        ).read()
 
     def test_class_init(self):
         """Test snapchat_dl init."""
@@ -70,3 +76,63 @@ class TestSnapchat_dl(unittest.TestCase):
         api_response.return_value = self.html_nostories
         with self.assertRaises(NoStoriesFound):
             self.snapchat_dl.download(self.username)
+
+    @mock.patch("snapchat_dl.snapchat_dl.SnapchatDL._api_response")
+    def test_get_stories_rsc(self, api_response):
+        """Test extracting an active story from RSC flight data."""
+        api_response.return_value = self.html_rsc
+        stories, user_info, *_ = self.snapchat_dl._web_fetch_story("exampleuser")
+
+        self.assertEqual(len(stories), 2)
+        self.assertEqual(user_info, {"username": "exampleuser"})
+        self.assertEqual(
+            stories[0],
+            {
+                "snapId": {"value": "snap-image"},
+                "snapUrls": {"mediaUrl": "https://example.com/story/image.jpg"},
+                "snapMediaType": 0,
+                "timestampInSec": {"value": 1700000000},
+            },
+        )
+        self.assertEqual(
+            stories[1],
+            {
+                "snapId": {"value": "snap-video"},
+                "snapUrls": {"mediaUrl": "https://example.com/story/video.mp4"},
+                "snapMediaType": 1,
+                "timestampInSec": {"value": 1700000000},
+            },
+        )
+
+    @mock.patch("snapchat_dl.snapchat_dl.SnapchatDL._api_response")
+    def test_no_stories_rsc(self, api_response):
+        """Test an RSC profile page without an active story."""
+        api_response.return_value = self.html_rsc_nostories
+        with self.assertRaises(NoStoriesFound):
+            self.snapchat_dl.download("exampleuser")
+
+    @mock.patch("snapchat_dl.snapchat_dl.requests.get")
+    def test_api_response_headers(self, get):
+        """Test that Brotli is advertised in the request headers."""
+        response = mock.Mock(status_code=200, text="profile")
+        get.return_value = response
+
+        self.assertEqual(self.snapchat_dl._api_response("exampleuser"), "profile")
+        headers = get.call_args.kwargs["headers"]
+        self.assertIn("br", headers["Accept-Encoding"])
+
+    @mock.patch("snapchat_dl.snapchat_dl.requests.get")
+    def test_api_response_forbidden(self, get):
+        """Test that an unexpected HTTP status raises APIResponseError."""
+        get.return_value = mock.Mock(status_code=403, text="Forbidden")
+
+        with self.assertRaises(APIResponseError):
+            self.snapchat_dl._api_response("exampleuser")
+
+    @mock.patch("snapchat_dl.snapchat_dl.requests.get")
+    def test_api_response_not_found(self, get):
+        """Test that a missing profile raises UserNotFoundError."""
+        get.return_value = mock.Mock(status_code=404, text="Not Found")
+
+        with self.assertRaises(UserNotFoundError):
+            self.snapchat_dl._api_response("exampleuser")
